@@ -1,0 +1,14 @@
+build/
+managed_components/
+
+sdkconfig.old
+dependencies.lock
+
+docs/*.pdf
+
+.vscode/
+.clangd
+.cache/
+
+.DS_Store
+Thumbs.db
