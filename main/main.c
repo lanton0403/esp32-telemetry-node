@@ -4,18 +4,51 @@
 #include "freertos/queue.h"
 #include "esp_log.h"
 
+#include "ring_buffer.h"
+
+#define TELEMETRY_QUEUE_LEN      5
+#define HISTORY_BUFFER_CAPACITY  10
+#define SENSOR_SAMPLE_PERIOD_MS  1000
+#define QUEUE_SEND_TIMEOUT_MS    100
+#define TASK_STACK_SIZE          4096
+#define TASK_PRIORITY            5
+
 static const char *TAG = "TELEMETRY";
-
-typedef struct {
-    float temperature;
-    float humidity;
-    uint32_t timestamp_ms;
-} telemetry_data_t;
-
-// Biến giữ địa chỉ của Queue (dùng chung cho 2 task)
 static QueueHandle_t telemetry_queue = NULL;
 
-void sensor_task(void *pvParameters) {
+static void logger_task(void *pvParameters) {
+    (void)pvParameters;
+
+    static telemetry_data_t history_buf[HISTORY_BUFFER_CAPACITY];
+    static ring_buffer_t history_rb;
+    rb_init(&history_rb, history_buf, HISTORY_BUFFER_CAPACITY);
+
+    telemetry_data_t rx_data;
+
+    while (1) {
+        if (xQueueReceive(telemetry_queue, &rx_data, portMAX_DELAY) == pdPASS) {
+            rb_push(&history_rb, &rx_data);
+
+            size_t count = rb_count(&history_rb);
+            float sum_temp = 0.0f;
+            telemetry_data_t sample;
+
+            for (size_t i = 0; i < count; i++) {
+                if (rb_get_at(&history_rb, i, &sample)) {
+                    sum_temp += sample.temperature;
+                }
+            }
+
+            float avg_temp = sum_temp / (float)count;
+            ESP_LOGI(TAG, "Temp: %.2f C | Avg: %.2f C | Samples: %zu",
+                     rx_data.temperature, avg_temp, count);
+        }
+    }
+}
+
+static void sensor_task(void *pvParameters) {
+    (void)pvParameters;
+
     telemetry_data_t data = {
         .temperature = 25.0f,
         .humidity = 60.0f,
@@ -23,44 +56,28 @@ void sensor_task(void *pvParameters) {
     };
 
     while (1) {
-        // TODO 1: Tăng data.temperature, data.timestamp_ms lên
+        // Simulated sensor data until hardware driver is integrated
         data.temperature += 0.1f;
-        if (data.temperature >= 30.0f){
+        if (data.temperature >= 30.0f) {
             data.temperature = 25.0f;
         }
+        data.timestamp_ms += SENSOR_SAMPLE_PERIOD_MS;
 
-        data.timestamp_ms += 1000;
-        // Đẩy bản sao của 'data' vào queue, chờ tối đa 100ms nếu queue đầy
-        if (xQueueSend(telemetry_queue, &data, pdMS_TO_TICKS(100)) != pdPASS) {
-            ESP_LOGW(TAG, "Queue day, khong gui duoc!");
+        if (xQueueSend(telemetry_queue, &data, pdMS_TO_TICKS(QUEUE_SEND_TIMEOUT_MS)) != pdPASS) {
+            ESP_LOGW(TAG, "Telemetry queue full, dropping sample");
         }
 
-        // Ngủ 1000ms (1 giây)
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-}
-
-void display_task(void *pvParameters) {
-    telemetry_data_t rx_data;
-
-    while (1) {
-        // Đứng chờ mãi mãi (portMAX_DELAY) cho tới khi có dữ liệu trong queue
-        if (xQueueReceive(telemetry_queue, &rx_data, portMAX_DELAY) == pdPASS) {
-            // TODO 2: Dùng ESP_LOGI(TAG, ...) để in rx_data ra màn hình
-            ESP_LOGI(TAG, "Temperature: %.2f|Humidity: %.2f%%|Timestamp(ms): %lu\n", rx_data.temperature, rx_data.humidity, rx_data.timestamp_ms);
-        }
+        vTaskDelay(pdMS_TO_TICKS(SENSOR_SAMPLE_PERIOD_MS));
     }
 }
 
 void app_main(void) {
-    // 1. Tạo queue chứa tối đa 5 phần tử, mỗi phần tử có kích thước bằng telemetry_data_t
-    telemetry_queue = xQueueCreate(5, sizeof(telemetry_data_t));
+    telemetry_queue = xQueueCreate(TELEMETRY_QUEUE_LEN, sizeof(telemetry_data_t));
     if (telemetry_queue == NULL) {
-        ESP_LOGE(TAG, "Tao queue that bai!");
+        ESP_LOGE(TAG, "Failed to create telemetry queue");
         return;
     }
 
-    // 2. Khởi chạy 2 task
-    xTaskCreate(sensor_task, "sensor_task", 4096, NULL, 5, NULL);
-    xTaskCreate(display_task, "display_task", 4096, NULL, 5, NULL);
+    xTaskCreate(sensor_task, "sensor_task", TASK_STACK_SIZE, NULL, TASK_PRIORITY, NULL);
+    xTaskCreate(logger_task, "logger_task", TASK_STACK_SIZE, NULL, TASK_PRIORITY, NULL);
 }
